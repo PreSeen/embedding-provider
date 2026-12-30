@@ -1117,3 +1117,90 @@ def test_settings_reads_overflow_and_requires_a_peer_when_enabled() -> None:
     with patch.dict(os.environ, {"OVERFLOW_BUSY_SECONDS": "10"}, clear=True):
         with pytest.raises(ValueError, match="PEER_BASE_URL"):
             Settings.from_env()
+
+
+def test_interactive_gpu_prewarms_separate_worker_and_closes_it() -> None:
+    class GPU(FakeRuntime):
+        closed = False
+
+        def runtime_status(self):
+            return {**super().runtime_status(), "preferred_device": "cuda", "loaded_device": self.device_name}
+
+        def close(self):
+            self.closed = True
+
+    gpu = GPU()
+    gpu.device_name = "cuda"
+    bulk = FakeRuntime()
+    settings = replace(_settings(), interactive_device="cuda", interactive_max_tokens=1024)
+    with patch("provider.app.EmbedderRuntime", return_value=gpu) as factory:
+        app = create_app(settings=settings, runtime=bulk)
+        factory.assert_not_called()
+        with TestClient(app) as client:
+            config = factory.call_args.args[0]
+            assert config.idle_offload_seconds == config.gpu_to_cpu_scale_down_texts == 0
+            assert gpu.seen_batches and not bulk.seen_batches
+            assert client.get("/healthz").json()["interactive_queue"]["runtime"]["loaded_device"] == "cuda"
+            response = client.post(
+                "/v1/embeddings", headers={"Authorization": "Bearer test-key"}, json={"input": ["recall query"]}
+            )
+            assert response.status_code == 200
+            assert gpu.seen_batches[-1] == 1 and not bulk.seen_batches
+        assert gpu.closed
+
+
+def test_cuda_interactive_startup_fails_without_visible_device() -> None:
+    settings = replace(_settings(), interactive_device="cuda", interactive_max_tokens=1024)
+    with patch("provider.app.EmbedderRuntime", return_value=FakeRuntime()):
+        with pytest.raises(RuntimeError, match="requires a visible GPU"):
+            with TestClient(create_app(settings=settings, runtime=FakeRuntime())):
+                pytest.fail("unexpected readiness")
+
+
+def test_nvml_probes_refresh_free_bytes_without_spawning_processes() -> None:
+    from provider.app import _probe_cuda_memory_bytes
+
+    with (
+        patch("provider.app._init_nvml"),
+        patch("provider.app.pynvml.nvmlDeviceGetHandleByIndex", return_value="card") as handle,
+        patch("provider.app.pynvml.nvmlDeviceGetMemoryInfo", side_effect=[
+            types.SimpleNamespace(free=n, total=100) for n in (60, 30)
+        ]),
+        patch("provider.app.subprocess.run", side_effect=AssertionError("unexpected subprocess")),
+    ):
+        assert _probe_cuda_memory_bytes("4") == (60, 100)
+        assert _probe_cuda_memory_bytes("4") == (30, 100)
+        handle.assert_called_with(4)
+
+
+def test_parallel_dispatch_grows_from_the_complete_batch_under_backlog() -> None:
+    from provider.app import EmbedderRuntime
+
+    class ParallelRuntime(FakeRuntime):
+        _preferred_device = "cuda"
+        record_parallel_dispatch = EmbedderRuntime.record_parallel_dispatch
+
+        def effective_gpu_forward_concurrency(self) -> int:
+            return 2
+
+        def _estimate_vram_text_cap(self) -> int:
+            return 4
+
+    async def run():
+        runtime = ParallelRuntime(estimate_max_texts_value=2)
+        runtime.adaptive_batch = AdaptiveBatchState(configured_max_batch_size=8)
+        runtime.adaptive_batch.record_successful_dispatch(text_count=1, vram_cap=4, allow_growth=True)
+        batcher = ContinuousBatcher(runtime, ProviderRuntimeStats(), window_secs=0)
+        loop = asyncio.get_running_loop()
+        state = _PendingRequestState(future=loop.create_future(), embeddings=[None] * 3, remaining=3)
+        items = [
+            _PendingItem(text=str(i), input_index=i, dimensions=1, task=None, state=state,
+                         enqueued_at=time.monotonic(), request_id="test")
+            for i in range(3)
+        ]
+        overflow = await batcher._dispatch(items, loop, observe_demand=True)
+        assert len(overflow) == 1
+        assert runtime.seen_batches == [1, 1]
+        assert runtime.adaptive_batch.current_target == 4
+
+    asyncio.run(run())

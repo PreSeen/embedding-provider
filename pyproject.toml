@@ -12,6 +12,7 @@ dependencies = [
   "uvicorn[standard]>=0.30.0",
   "transformers>=4.57.0",
   "peft>=0.15.2",
+  "nvidia-ml-py>=12.535.77",
   "numpy>=1.26.0",
   "httpx>=0.27.0",
 ]
