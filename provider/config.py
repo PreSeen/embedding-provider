@@ -61,6 +61,8 @@ class Settings:
     cuda_vram_safety_total_ratio: float = 0.05
     gpu_forward_concurrency: int = 1
     cuda_retry_seconds: float = 300.0
+    interactive_device: str = "cpu"
+    interactive_batch_window_ms: int = 5
     interactive_max_tokens: int = 0
     cuda_max_forward_tokens: int = 0
     cpu_max_forward_tokens: int = 0
@@ -70,6 +72,10 @@ class Settings:
     overflow_busy_seconds: float = 0.0
 
     def __post_init__(self) -> None:
+        if self.interactive_device not in ("cpu", "cuda"):
+            raise ValueError("INTERACTIVE_DEVICE must be cpu or cuda")
+        if self.interactive_batch_window_ms < 0:
+            raise ValueError("INTERACTIVE_BATCH_WINDOW_MS must be nonnegative")
         if self.overflow_busy_seconds > 0 and not self.peer_base_url:
             raise ValueError("OVERFLOW_BUSY_SECONDS needs PEER_BASE_URL")
         for name, budget in (
@@ -112,6 +118,8 @@ class Settings:
             cuda_vram_safety_total_ratio=_env_float("CUDA_VRAM_SAFETY_TOTAL_RATIO", "0.05"),
             gpu_forward_concurrency=_positive_env_int("GPU_FORWARD_CONCURRENCY", "1"),
             cuda_retry_seconds=_env_float("CUDA_RETRY_SECONDS", "300"),
+            interactive_device=os.getenv("INTERACTIVE_DEVICE", "cpu").strip().lower(),
+            interactive_batch_window_ms=_env_int("INTERACTIVE_BATCH_WINDOW_MS", "5") or 0,
             interactive_max_tokens=_env_int("INTERACTIVE_MAX_TOKENS", "0") or 0,
             cuda_max_forward_tokens=_env_int("CUDA_MAX_FORWARD_TOKENS", "0") or 0,
             cpu_max_forward_tokens=_env_int("CPU_MAX_FORWARD_TOKENS", "0") or 0,

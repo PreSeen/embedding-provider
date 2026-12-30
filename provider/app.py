@@ -16,7 +16,7 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import threading
 from typing import Any, Literal
@@ -24,6 +24,7 @@ from uuid import uuid4
 
 import httpx
 import numpy as np
+import pynvml
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -67,32 +68,20 @@ def _resolve_gpu_index() -> str | None:
     return None
 
 
+@functools.cache
+def _init_nvml() -> None:
+    pynvml.nvmlInit()
+
+
 def _probe_cuda_memory_bytes(gpu_index: str | None = None) -> tuple[int | None, int | None]:
-    command = [
-        "nvidia-smi",
-        "--query-gpu=memory.free,memory.total",
-        "--format=csv,noheader,nounits",
-    ]
-    gpu_index = gpu_index if gpu_index is not None else _resolve_gpu_index()
-    if gpu_index is not None:
-        command.insert(1, f"--id={gpu_index}")
+    # Keep NVML initialized. Read a fresh sample even during OOM recovery and card selection.
+    index = gpu_index if gpu_index is not None else _resolve_gpu_index()
     try:
-        completed = subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except Exception:
-        return None, None
-    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-    if not lines:
-        return None, None
-    try:
-        free_raw, total_raw = [part.strip() for part in lines[0].split(",", 1)]
-        return int(free_raw) * 1024 * 1024, int(total_raw) * 1024 * 1024
-    except Exception:
+        _init_nvml()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(int(index or 0))
+        memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        return memory.free, memory.total
+    except pynvml.NVMLError:
         return None, None
 
 
@@ -1849,6 +1838,14 @@ class EmbedderRuntime:
         vram_cap = self._estimate_vram_text_cap()
         return min(vram_cap, max(1, self._settings.cpu_batch_target))
 
+    def record_parallel_dispatch(self, text_count: int) -> None:
+        # Each lane sees only a fraction of the target. Grow once for the
+        # completed batch, still respecting the VRAM cap and any OOM ceiling.
+        if self._preferred_device == "cuda":
+            self.adaptive_batch.record_successful_dispatch(
+                text_count=text_count, vram_cap=self._estimate_vram_text_cap(), allow_growth=True,
+            )
+
     def _estimate_vram_text_cap(self) -> int:
         """Return a safe upper bound on texts for the next forward pass based on free VRAM."""
         hard_cap = self._settings.max_batch_size
@@ -1987,26 +1984,21 @@ class ContinuousBatcher:
                 pending.append(await self._queue.get())
                 pending_from_overflow = False
 
-                # Drain for the remaining window.
-                deadline = loop.time() + self._window
-                while True:
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        break
+            # Keep overflow ahead of newer arrivals. Spend the batching window only
+            # once, measured from enqueue rather than from the previous forward's end.
+            deadline = pending[0].enqueued_at + self._window
+            while not self._queue.empty():
+                pending.append(self._queue.get_nowait())
+            if not pending_from_overflow and len(pending) == 1:
+                while (remaining := deadline - time.monotonic()) > 0:
                     try:
-                        item = await asyncio.wait_for(self._queue.get(), timeout=remaining)
-                        pending.append(item)
-                    except (asyncio.TimeoutError, TimeoutError):
+                        pending.append(await asyncio.wait_for(self._queue.get(), timeout=remaining))
+                    except asyncio.TimeoutError:
                         break
-            else:
-                ready_items: list[_PendingItem] = []
-                while True:
-                    try:
-                        ready_items.append(self._queue.get_nowait())
-                    except asyncio.QueueEmpty:
+                    if not self._queue.empty():
+                        while not self._queue.empty():
+                            pending.append(self._queue.get_nowait())
                         break
-                if ready_items:
-                    pending = [pending[0], *ready_items, *pending[1:]]
 
             # Dispatch; overflow (texts that didn't fit in VRAM) is returned
             # and processed immediately in the next iteration without a new window wait.
@@ -2075,6 +2067,11 @@ class ContinuousBatcher:
 
             try:
                 results = await asyncio.gather(*(encode_lane(lane) for lane in lanes), return_exceptions=True)
+                if (
+                    len(lanes) > 1 and group_overflow and text_count == max_texts
+                    and not any(isinstance(result, BaseException) for result in results)
+                ):
+                    self._runtime.record_parallel_dispatch(text_count)
                 for lane, result in zip(lanes, results):
                     if isinstance(result, BaseException):
                         for item in lane:
@@ -2523,7 +2520,7 @@ def create_app(
     resolved_runtime.attach_stats(stats)
     batcher = ContinuousBatcher(resolved_runtime, stats=stats, window_secs=resolved_settings.batch_window_ms / 1000)
     # Requests whose uncached inputs total at most INTERACTIVE_MAX_TOKENS go to a second queue with
-    # its own CPU encoder, so they never wait behind a bulk forward. The queue is built at startup, not
+    # its own encoder, so they never wait behind a bulk forward. The queue is built at startup, not
     # here: this module's `app = create_app()` also runs in the GPU worker (it imports the provider
     # package), and loading the CPU model hides CUDA, which left the worker with no CUDA devices.
     interactive_stats = ProviderRuntimeStats()
@@ -2571,14 +2568,20 @@ def create_app(
         overflow_counts["forwarded_total"] += 1
         return peer_response
 
+    interactive_gpu: EmbedderRuntime | None = None
+
     def interactive_queue_status() -> dict[str, Any] | None:
         if interactive_batcher is None:
             return None
-        return {"max_tokens": resolved_settings.interactive_max_tokens, "stats": interactive_stats.snapshot()}
+        return {
+            "max_tokens": resolved_settings.interactive_max_tokens,
+            "stats": interactive_stats.snapshot(),
+            "runtime": interactive_gpu.runtime_status() if interactive_gpu else {"loaded_device": "cpu"},
+        }
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal interactive_batcher, peer_client
+        nonlocal interactive_batcher, peer_client, interactive_gpu
         if resolved_settings.peer_base_url and resolved_settings.overflow_busy_seconds > 0:
             peer_headers = {"Authorization": f"Bearer {resolved_settings.peer_api_key}"} if resolved_settings.peer_api_key else {}
             peer_client = httpx.AsyncClient(
@@ -2588,10 +2591,31 @@ def create_app(
                 transport=peer_transport,
             )
         if resolved_settings.interactive_max_tokens > 0:
+            encoder = interactive_runtime
+            if encoder is None and resolved_settings.interactive_device == "cuda":
+                # Dedicated worker: Jina switches adapters in encode(), so never share
+                # the bulk model with concurrent interactive requests.
+                interactive_gpu = EmbedderRuntime(replace(
+                    resolved_settings, start_device="cuda", idle_offload_seconds=0,
+                    gpu_to_cpu_scale_down_texts=0,
+                ))
+                interactive_gpu.attach_stats(interactive_stats)
+                try:
+                    if interactive_gpu.runtime_status()["preferred_device"] != "cuda":
+                        raise RuntimeError("INTERACTIVE_DEVICE=cuda requires a visible GPU")
+                    warmup_size = min(16, resolved_settings.max_batch_size or 16,
+                                      max(1, resolved_settings.interactive_max_tokens // 16))
+                    await asyncio.to_thread(interactive_gpu.encode, ["warmup"] * warmup_size)
+                    if interactive_gpu.device_name != "cuda":
+                        raise RuntimeError("Interactive GPU warmup failed")
+                except BaseException:
+                    interactive_gpu.close()
+                    raise
+                encoder = interactive_gpu
             interactive_batcher = ContinuousBatcher(
-                interactive_runtime or resolved_runtime.create_interactive_encoder(),
+                encoder or resolved_runtime.create_interactive_encoder(),
                 stats=interactive_stats,
-                window_secs=resolved_settings.batch_window_ms / 1000,
+                window_secs=resolved_settings.interactive_batch_window_ms / 1000,
                 max_forward_tokens=resolved_settings.interactive_max_tokens,
                 name="interactive",
             )
@@ -2625,6 +2649,8 @@ def create_app(
                 pass
         if peer_client is not None:
             await peer_client.aclose()
+        if interactive_gpu is not None:
+            interactive_gpu.close()
         resolved_runtime.close()
 
     app = FastAPI(title="Embedding Provider", version="0.3.0", lifespan=lifespan)
