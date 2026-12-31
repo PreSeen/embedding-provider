@@ -1,0 +1,15 @@
+[Unit]
+Description=Embedding provider (jina v5 small, retrieval) on card @CARD@
+
+[Service]
+User=derek
+Group=derek
+WorkingDirectory=@RELEASE@
+EnvironmentFile=@RELEASE@/deployments/a100/jina-v5-small.conf
+Environment=PORT=@PORT@ CUDA_VISIBLE_DEVICES=@CARD@ PYTHONPATH=@RELEASE@:@RELEASE@/lib
+ExecStart=/data/derek/embedding-provider/.venv/bin/python -m uvicorn provider.app:app --host 127.0.0.1 --port @PORT@
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

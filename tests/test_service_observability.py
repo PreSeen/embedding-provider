@@ -444,6 +444,30 @@ def test_adaptive_batch_state_caps_growth_after_oom_backoff() -> None:
     assert state.current_target == 16
 
 
+def test_adaptive_batch_state_grows_past_an_oom_ceiling_after_a_while() -> None:
+    state = AdaptiveBatchState(configured_max_batch_size=64, oom_ceiling_seconds=300)
+    with patch("provider.app.time.monotonic", return_value=1000.0) as clock:
+        state.record_oom_backoff(failed_text_count=20)
+        for text_count in [1, 2, 4, 8, 10]:
+            state.record_successful_dispatch(text_count=text_count, vram_cap=64, allow_growth=True)
+        assert state.current_target == 10
+
+        clock.return_value = 1299.0
+        state.record_successful_dispatch(text_count=10, vram_cap=64, allow_growth=True)
+        assert state.current_target == 10
+
+        clock.return_value = 1300.0
+        state.record_successful_dispatch(text_count=10, vram_cap=64, allow_growth=True)
+        assert state.current_target == 20
+        assert state.snapshot()["oom_target_ceiling"] is None
+
+        # Memory is still short: the ceiling is back, and its time starts again.
+        state.record_oom_backoff(failed_text_count=20)
+        clock.return_value = 1599.0
+        state.record_successful_dispatch(text_count=10, vram_cap=64, allow_growth=True)
+        assert state.current_target == 10
+
+
 def test_settings_reads_runtime_tuning_from_env() -> None:
     with patch.dict(
         os.environ,

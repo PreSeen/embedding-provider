@@ -480,6 +480,7 @@ class AdaptiveBatchState:
         *,
         growth_factor: int = 2,
         demand_ema_alpha: float = 0.5,
+        oom_ceiling_seconds: float = 300.0,
     ) -> None:
         configured_cap = configured_max_batch_size or self._DEFAULT_MAX_TARGET
         self._hard_cap = max(1, int(configured_cap))
@@ -493,6 +494,8 @@ class AdaptiveBatchState:
         self._last_vram_cap: int | None = None
         self._adjustments_total = 0
         self._oom_target_ceiling: int | None = None
+        self._oom_at = 0.0
+        self._oom_ceiling_seconds = max(0.0, float(oom_ceiling_seconds))
         self._lock = threading.Lock()
 
     @property
@@ -520,6 +523,7 @@ class AdaptiveBatchState:
             self._last_vram_cap = vram_cap if vram_cap is None else max(1, int(vram_cap))
             if not allow_growth or self._last_batch_texts < self._current_target:
                 return
+            self._lift_old_oom_ceiling_locked()
             next_target = min(self._hard_cap, max(1, self._current_target * self._growth_factor))
             if self._last_vram_cap is not None:
                 next_target = min(next_target, self._last_vram_cap)
@@ -558,9 +562,17 @@ class AdaptiveBatchState:
                 if self._oom_target_ceiling is None
                 else min(self._oom_target_ceiling, next_target)
             )
+            self._oom_at = time.monotonic()
             if next_target < self._current_target:
                 self._current_target = next_target
                 self._adjustments_total += 1
+
+    def _lift_old_oom_ceiling_locked(self) -> None:
+        """An OOM says how many texts were too many for the memory and the text lengths of that moment. A service that never
+        idles long enough to be reset would keep that ceiling for good. After a while it may grow again, step by step; if the
+        memory is still short, the next OOM sets a new ceiling at the cost of one repeated forward."""
+        if self._oom_target_ceiling is not None and time.monotonic() - self._oom_at >= self._oom_ceiling_seconds:
+            self._oom_target_ceiling = None
 
     def snapshot(self) -> dict[str, int | float | None]:
         with self._lock:
@@ -1076,6 +1088,7 @@ class EmbedderRuntime:
             settings.max_batch_size,
             growth_factor=settings.cuda_batch_growth_factor,
             demand_ema_alpha=settings.cuda_batch_demand_ema_alpha,
+            oom_ceiling_seconds=settings.cuda_retry_seconds,
         )
         self._engine_state = "offloaded" if self._use_gpu_worker else "hot"
         self._reload_in_progress = False

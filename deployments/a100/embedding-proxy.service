@@ -1,0 +1,14 @@
+[Unit]
+Description=Load balancer for the embedding providers on port 18120
+After=network-online.target llm-embedding-provider.service llm-embedding-provider-2.service
+
+[Service]
+User=derek
+Group=derek
+WorkingDirectory=@RELEASE@
+ExecStart=/data/derek/bin/caddy run --adapter caddyfile --config @RELEASE@/deployments/a100/embedding.Caddyfile
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

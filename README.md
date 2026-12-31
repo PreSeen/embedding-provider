@@ -206,7 +206,21 @@ The benchmark never prints the API key and requires at least 10% aggregate throu
 
 ## VRAM-Aware Batching
 
-On CUDA hosts, `MAX_BATCH_SIZE` is a hard upper bound, not the batch size used blindly. Before the runtime has a GPU memory sample, it probes with a single text. The GPU worker reports peak memory growth per text for that real encode call, and later chunks use the current free VRAM minus safety headroom to choose the next batch size. Batch growth is ramped after the probe, so the runtime grows at most 1, 2, 4, 8, and onward instead of jumping directly to the hard cap. The CUDA target stays stable across small follow-up requests; sustained small batches are handled by scaling back down to CPU. If available VRAM is below the safety headroom, the runtime keeps forwarding one text at a time. CUDA OOM backoff remains the final guard for unusually large inputs. On CPU, `CPU_BATCH_TARGET` controls the normal queue-drain target, with `MAX_BATCH_SIZE` still acting as the hard upper bound.
+On CUDA hosts, `MAX_BATCH_SIZE` is a hard upper bound, not the batch size used blindly. Before the runtime has a GPU memory sample, it probes with a single text. The GPU worker reports peak memory growth per text for that real encode call, and later chunks use the current free VRAM minus safety headroom to choose the next batch size. Batch growth is ramped after the probe, so the runtime grows at most 1, 2, 4, 8, and onward instead of jumping directly to the hard cap. The CUDA target stays stable across small follow-up requests; sustained small batches are handled by scaling back down to CPU. If available VRAM is below the safety headroom, the runtime keeps forwarding one text at a time. CUDA OOM backoff remains the final guard for unusually large inputs: it halves the batch and keeps that as a ceiling for `CUDA_RETRY_SECONDS` (default 300), after which the batch may grow again. On CPU, `CPU_BATCH_TARGET` controls the normal queue-drain target, with `MAX_BATCH_SIZE` still acting as the hard upper bound.
+
+## A100 (CN)
+
+Two instances serve CN Memory: cards 4 (port 17997) and 7 (port 17996), behind the proxy on ports 18120 and 18101 (public `http://27.221.10.54:41006/retrieval/v1`). Everything the host runs comes from `deployments/a100`; do not edit it there.
+
+```bash
+scripts/deploy_a100.sh            # origin/main
+scripts/deploy_a100.sh <commit>   # an earlier commit of main that has deployments/a100, to go back
+```
+
+It unpacks the commit to `/opt/embedding-provider/<commit>`, writes the three systemd units, and restarts one instance after the other, so one of them always answers. The proxy restarts only when its rules changed; its ports are then closed for about a second. Keep the releases on the host while the proxy unit names them.
+
+- `PYTORCH_ALLOC_CONF=per_process_memory_fraction:0.15` lets each worker process take 6 GiB. An instance has two, bulk and interactive. Card 4 is shared with speech services, so check its free memory before raising it. It must leave room for a forward of `CUDA_MAX_FORWARD_TOKENS` (3.4 GiB at 8,192): on 2026-12-31 the former 2.75 GiB ran out of memory and held the bulk queue at 10 texts.
+- One free card handled 130-140 texts/s with synthetic Chinese texts of about 200 characters (2026-12-31, 8 requests of 32 at the same time), against about 70 for the instance on card 4 before this change. A client that sends one request at a time gets much less.
 
 ## Remote Sync
 
