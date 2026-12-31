@@ -214,10 +214,10 @@ Two instances serve CN Memory: cards 4 (port 17997) and 7 (port 17996), behind t
 
 ```bash
 scripts/deploy_a100.sh            # origin/main
-scripts/deploy_a100.sh <commit>   # an earlier commit of main, to go back
+scripts/deploy_a100.sh <commit>   # an earlier commit of main that has deployments/a100, to go back
 ```
 
-It unpacks the commit to `/opt/embedding-provider/<commit>`, writes the three systemd units, and restarts one instance after the other, so one of them always answers.
+It unpacks the commit to `/opt/embedding-provider/<commit>`, writes the three systemd units, and restarts one instance after the other, so one of them always answers. The proxy restarts only when its rules changed; its ports are then closed for about a second. Keep the releases on the host while the proxy unit names them.
 
 - `PYTORCH_ALLOC_CONF=per_process_memory_fraction:0.15` lets each worker process take 6 GiB. An instance has two, bulk and interactive. Card 4 is shared with speech services, so check its free memory before raising it. It must leave room for a forward of `CUDA_MAX_FORWARD_TOKENS` (3.4 GiB at 8,192): on 2026-12-31 the former 2.75 GiB ran out of memory and held the bulk queue at 10 texts.
 - One free card handled 130-140 texts/s with synthetic Chinese texts of about 200 characters (2026-12-31, 8 requests of 32 at the same time), against about 70 for the instance on card 4 before this change. A client that sends one request at a time gets much less.

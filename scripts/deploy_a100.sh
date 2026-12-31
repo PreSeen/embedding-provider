@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Release a commit to the A100 host: two instances (cards 4 and 7) behind one proxy. The host is never edited by hand; its
-# units, settings and proxy rules come from deployments/a100. To go back, run this again with the earlier commit.
+# units, settings and proxy rules come from deployments/a100. To go back, run this again with an earlier commit that has them.
 #   scripts/deploy_a100.sh [commit]     (default: origin/main)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -8,6 +8,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 HOST="${A100_HOST:-a100-1}"
 REVISION="$(git rev-parse --verify "${1:-origin/main}^{commit}")"
 git merge-base --is-ancestor "$REVISION" origin/main || { echo "$REVISION is not on origin/main" >&2; exit 1; }
+git cat-file -e "$REVISION:deployments/a100" || { echo "$REVISION is older than deployments/a100" >&2; exit 1; }
 RELEASE="/opt/embedding-provider/${REVISION:0:7}"
 
 STAGE="$(mktemp -d)"
@@ -41,16 +42,21 @@ ready() {  # port: healthy and answering with a vector from the card
 
 unit llm-embedding-provider-2 embedding-provider.service 17996 7
 unit llm-embedding-provider embedding-provider.service 17997 4
-unit llm-embedding-proxy embedding-proxy.service - -
-/data/derek/bin/caddy validate --adapter caddyfile --config "$RELEASE/deployments/a100/embedding.Caddyfile" >/dev/null 2>&1
+# Restarting the proxy closes its ports for about a second, so it keeps running when its rules are the same.
+RULES="$(systemctl show llm-embedding-proxy -p ExecStart | grep -oE -- '--config [^ ;]+' | head -1 | cut -d' ' -f2)"
+PROXY=keep
+if ! cmp -s "$RULES" "$RELEASE/deployments/a100/embedding.Caddyfile" || ! systemctl is-active --quiet llm-embedding-proxy; then
+  PROXY=restart
+  /data/derek/bin/caddy validate --adapter caddyfile --config "$RELEASE/deployments/a100/embedding.Caddyfile" >/dev/null 2>&1
+  unit llm-embedding-proxy embedding-proxy.service - -
+fi
 sudo systemctl daemon-reload
 sudo systemctl enable --quiet llm-embedding-provider llm-embedding-provider-2 llm-embedding-proxy
 
 # One after the other: the proxy always has an instance to send to.
 sudo systemctl restart llm-embedding-provider-2
 ready 17996
-sudo systemctl restart llm-embedding-proxy
-sleep 2
+[ "$PROXY" = keep ] || { sudo systemctl restart llm-embedding-proxy; sleep 2; }
 ready 18120
 sudo systemctl restart llm-embedding-provider
 ready 17997
