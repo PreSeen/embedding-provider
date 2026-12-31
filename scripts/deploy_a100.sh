@@ -29,9 +29,11 @@ unit() {  # name template port card
   sed "s|@RELEASE@|$RELEASE|g; s|@PORT@|$3|g; s|@CARD@|$4|g" "$RELEASE/deployments/a100/$2" | sudo tee "$UNITS/$1.service" >/dev/null
 }
 
-ready() {  # port: healthy and answering with a vector from the card
+ready() {  # port: both queues answer, and the bulk one from the card. A short text alone would leave the bulk model unloaded.
+  local long; long="$(printf 'ready %.0s' $(seq 2000))"
   for _ in $(seq 180); do
     if curl -fsS -m 20 "127.0.0.1:$1/v1/embeddings" -H 'Content-Type: application/json' -d '{"input":["ready"]}' -o /dev/null 2>/dev/null \
+      && curl -fsS -m 60 "127.0.0.1:$1/v1/embeddings" -H 'Content-Type: application/json' -d "{\"input\":[\"$long\"]}" -o /dev/null 2>/dev/null \
       && curl -fsS -m 5 "127.0.0.1:$1/healthz" | grep -q '"device":"cuda"'; then
       echo "port $1 is ready"; return 0
     fi
